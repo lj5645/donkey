@@ -163,11 +163,15 @@ async fn handle_inner(state: AppState, request: Request) -> ApiResult<Response> 
     let method = request.method().clone();
     let mut headers = request.headers().clone();
     // 客户端没声明 OCI 能力时，由代理补齐 Accept，否则只提供 OCI 的上游会直接 404。
-    let media_fallback = state.config.media_type_fallback
-        && !crate::media_fallback::client_supports_oci(&headers);
+    let media_fallback =
+        state.config.media_type_fallback && !crate::media_fallback::client_supports_oci(&headers);
     if media_fallback {
         crate::media_fallback::upgrade_accept(&mut headers);
     }
+    // 补 Accept 只影响上游返回哪种表示，字节不变；改写响应体则会让字节不再等于
+    // 请求的 digest。所以按 digest 取 manifest 的请求逐字节透传，客户端的内容
+    // 寻址校验才不会失败。
+    let rewrite_manifest = media_fallback && !manifest_reference_is_digest(&upstream_path);
     let pull_subject = (matches!(method, Method::GET | Method::HEAD)
         && state.runtime_flags.pull_logging_enabled())
     .then(|| manifest_pull_subject(&upstream_path))
@@ -206,7 +210,7 @@ async fn handle_inner(state: AppState, request: Request) -> ApiResult<Response> 
             }
         }
     }
-    if media_fallback && response.status().is_success() {
+    if rewrite_manifest && response.status().is_success() {
         response = crate::media_fallback::downgrade_response(response).await;
     }
     Ok(response)
@@ -1626,6 +1630,15 @@ fn valid_sha256_digest(value: &str) -> bool {
         && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// 请求是否按 digest 而不是按 tag 取 manifest。
+///
+/// 按 digest 取到的内容会被客户端做摘要校验，因此这条路径必须逐字节透传。
+fn manifest_reference_is_digest(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    path.rsplit_once("/manifests/")
+        .is_some_and(|(_, reference)| valid_sha256_digest(reference))
+}
+
 async fn proxy_passthrough(
     state: &AppState,
     method: Method,
@@ -2159,5 +2172,25 @@ mod tests {
         );
         assert_eq!(state.nodes.capacity.active(node.node.id), 0);
         manifest.assert_calls(1);
+    }
+
+    #[test]
+    fn tells_digest_references_apart_from_tags() {
+        let digest = format!("/v2/library/alpine/manifests/sha256:{}", "a".repeat(64));
+        assert!(manifest_reference_is_digest(&digest));
+        assert!(manifest_reference_is_digest(&format!(
+            "{digest}?ns=docker.io"
+        )));
+        assert!(!manifest_reference_is_digest(
+            "/v2/library/alpine/manifests/latest"
+        ));
+        assert!(!manifest_reference_is_digest(
+            "/v2/library/alpine/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+        // 非 manifest 路径一律不拦，交给下游判定。
+        assert!(!manifest_reference_is_digest("/v2/"));
+        assert!(!manifest_reference_is_digest(
+            "/v2/library/alpine/tags/list"
+        ));
     }
 }

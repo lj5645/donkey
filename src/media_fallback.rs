@@ -12,6 +12,11 @@
 //!
 //! 只改 `mediaType` 字符串和 `Content-Type` 头，layer / config 的字节与
 //! digest 一律不动——这正是 registry 侧降级会做的事，索引结构完全一致。
+//!
+//! 改写会改变 manifest 自身的字节，所以调用方只对**按 tag 取到的**响应做降级：
+//! 按 digest 取 manifest 的请求会被客户端做内容寻址校验，必须逐字节透传。
+//! 由此产生的差异是：index 里 `manifests[].mediaType` 已改成 Docker 类型，
+//! 而子 manifest 仍按上游原样返回 OCI 类型——digest 与字节始终自洽。
 
 use axum::{
     body::{Body, to_bytes},
@@ -46,12 +51,16 @@ pub fn client_supports_oci(headers: &HeaderMap) -> bool {
 ///
 /// 客户端原有偏好顺序保持不变，补在末尾。
 pub fn upgrade_accept(headers: &mut HeaderMap) {
+    // Docker 会把 Accept 拆成多行发送；只读第一行会丢掉其余值，所以要像
+    // `forward_headers` 那样把全部行合并成一个逗号分隔的头。
     let existing = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
     let upgraded = if existing.is_empty() {
         format!("{OCI_INDEX}, {OCI_MANIFEST}, {DOCKER_LIST}, {DOCKER_MANIFEST}")
     } else {
@@ -139,6 +148,10 @@ pub async fn downgrade_response(response: Response) -> Response {
         if let Ok(value) = HeaderValue::from_str(target) {
             parts.headers.insert(header::CONTENT_TYPE, value);
         }
+        // 同一个 tag 的 GET 会被改写成另一份字节，上游的 ETag 与 digest 都不再
+        // 描述客户端实际会拿到的那份表示。
+        parts.headers.remove(header::ETAG);
+        parts.headers.remove("docker-content-digest");
         return Response::from_parts(parts, Body::empty());
     }
     let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -157,8 +170,10 @@ pub async fn downgrade_response(response: Response) -> Response {
     parts
         .headers
         .insert(header::CONTENT_LENGTH, HeaderValue::from(encoded.len()));
-    // 内容变了，缓存的 ETag 不再对应，交给客户端重新协商。
+    // 内容变了：ETag 与 Docker-Content-Digest 都指向改写前的字节，
+    // 继续透传会让客户端以为拿到的就是那个 digest 对应的 manifest。
     parts.headers.remove(header::ETAG);
+    parts.headers.remove("docker-content-digest");
 
     Response::from_parts(parts, Body::from(encoded))
 }
@@ -217,6 +232,30 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_accept_without_dropping_extra_lines() {
+        // Docker 把 Accept 拆成多行；补 OCI 类型时不能把后面的行弄丢。
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static("application/vnd.docker.distribution.manifest.v2+json"),
+        );
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static("application/vnd.docker.distribution.manifest.list.v2+json"),
+        );
+        upgrade_accept(&mut headers);
+        let values: Vec<_> = headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(values.len(), 1, "升级后应合并成一个头");
+        assert!(values[0].contains(DOCKER_LIST));
+        assert!(values[0].contains(DOCKER_MANIFEST));
+        assert!(values[0].contains(OCI_INDEX));
+    }
+
+    #[test]
     fn rewrites_index_and_manifest_fields() {
         let mut value = serde_json::json!({
             "schemaVersion": 2,
@@ -270,10 +309,9 @@ mod tests {
             "manifests": [ { "mediaType": OCI_MANIFEST, "digest": "sha256:aa" } ]
         });
         let mut response = Response::new(Body::from(body.to_string()));
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(OCI_INDEX),
-        );
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(OCI_INDEX));
         let downgraded = downgrade_response(response).await;
         assert_eq!(
             downgraded.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -284,6 +322,34 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["mediaType"], DOCKER_LIST);
+    }
+
+    #[tokio::test]
+    async fn downgrade_drops_digest_headers() {
+        // 改写后的字节不再对应上游 digest，透传这两个头会误导客户端。
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": { "mediaType": OCI_CONFIG, "digest": "sha256:bb", "size": 2 }
+        });
+        let mut response = Response::new(Body::from(body.to_string()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(OCI_MANIFEST));
+        response.headers_mut().insert(
+            "docker-content-digest",
+            HeaderValue::from_static("sha256:cccc"),
+        );
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("\"sha256:cccc\""));
+        let downgraded = downgrade_response(response).await;
+        assert!(downgraded.headers().get("docker-content-digest").is_none());
+        assert!(downgraded.headers().get(header::ETAG).is_none());
+        assert_eq!(
+            downgraded.headers().get(header::CONTENT_TYPE).unwrap(),
+            DOCKER_MANIFEST
+        );
     }
 
     #[tokio::test]
@@ -316,6 +382,10 @@ mod tests {
         response
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("1234"));
+        response.headers_mut().insert(
+            "docker-content-digest",
+            HeaderValue::from_static("sha256:dddd"),
+        );
         let downgraded = downgrade_response(response).await;
         assert_eq!(
             downgraded.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -325,5 +395,7 @@ mod tests {
             downgraded.headers().get(header::CONTENT_LENGTH).unwrap(),
             "1234"
         );
+        // 同一个 tag 的 GET 会被改写，上游 digest 不再是这份表示的身份。
+        assert!(downgraded.headers().get("docker-content-digest").is_none());
     }
 }
