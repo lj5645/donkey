@@ -56,6 +56,10 @@ pub struct Config {
     pub pull_log_max_entries: u64,
     /// 客户端不声明 OCI 能力时，由代理补 Accept 并改写响应媒体类型
     pub media_type_fallback: bool,
+    /// 按访问主机名首段路由 Registry。设为 `12725500.xyz` 时，
+    /// `ghcr.12725500.xyz/owner/image` 直接走 ghcr 路由，路径里不再需要
+    /// `/ghcr` 前缀。留空则不启用该行为。
+    pub registry_host_suffix: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +226,7 @@ impl Config {
             pull_log_retention_days: u64_env("DONKEY_PULL_LOG_RETENTION_DAYS", 30, 1, 3650)?,
             pull_log_max_entries: u64_env("DONKEY_PULL_LOG_MAX_ENTRIES", 10_000, 100, 1_000_000)?,
             media_type_fallback: bool_env("DONKEY_MEDIA_TYPE_FALLBACK", false)?,
+            registry_host_suffix: host_suffix_env("DONKEY_REGISTRY_HOST_SUFFIX")?,
         };
 
         if config.admin_addr.ip().is_unspecified()
@@ -289,6 +294,7 @@ impl Config {
             pull_log_retention_days: 30,
             pull_log_max_entries: 10_000,
             media_type_fallback: false,
+            registry_host_suffix: None,
         }
     }
 
@@ -437,6 +443,30 @@ fn optional_secret(key: &str) -> Option<SecretString> {
 
 fn optional_string(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// 解析按域名路由用的后缀。允许写成 `.example.com`，但不接受带端口或路径的值，
+/// 避免和客户端实际发来的 Host 头对不上。
+fn host_suffix_env(key: &str) -> anyhow::Result<Option<String>> {
+    let Some(raw) = optional_string(key) else {
+        return Ok(None);
+    };
+    let value = raw
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.contains('/')
+        || value.contains(':')
+        || value.contains(char::is_whitespace)
+        || !value.contains('.')
+    {
+        bail!("{key} must be a bare domain suffix such as example.com");
+    }
+    Ok(Some(value))
 }
 
 fn oidc_config() -> anyhow::Result<Option<OidcConfig>> {

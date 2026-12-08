@@ -155,6 +155,26 @@ docker pull registry.example.com/ghcr/owner/image:tag
 
 自定义 Registry 也使用独立且唯一的路径前缀。内置命名空间可以编辑、启用或停用，但不能删除；仍被节点引用的自定义命名空间也不能删除。
 
+### 按域名路由（可选，省掉路径前缀）
+
+如果不想每次都写 `/ghcr` 这类前缀，可以给每个 Registry 配一个子域名，用主机名首段选路由：
+
+```dotenv
+DONKEY_REGISTRY_HOST_SUFFIX=example.com
+```
+
+```bash
+# 主机名首段是路由 key：ghcr -> GHCR 路由，docker/hub -> Docker Hub
+docker pull ghcr.example.com/owner/image:tag        # 等价于 registry.example.com/ghcr/owner/image:tag
+docker pull hub.example.com/library/alpine:latest    # 走默认（Docker Hub）路由
+```
+
+- 只对配置了后缀的主机名生效；解析顺序仍然是**路径前缀优先**，所以 `registry.example.com/ghcr/...` 这种老写法不受影响。
+- 只认单层子域名：`a.b.example.com` 和主机名本身等于后缀的情况不参与路由，避免把普通仓库路径误判成命名空间。
+- 首段必须命中已存在的路由 key（内置为 `dockerhub`、`ghcr`；自定义命名空间的 key 同样可用），命不中则回落默认路由。
+- 需要 DNS 把 `ghcr.example.com` 指向 Donkey，且证书覆盖 `*.example.com`（或用 `DONKEY_REGISTRY_EXTERNAL_TLS` 交给反代终止 TLS）。
+- 主机名模式下仓库路径按上游原样透传。因为路径前缀仍然优先，`ghcr.example.com/ghcr/owner/image` 也能用（前缀会被剥掉），但两种写法混着来容易看花眼，建议只用其中一种。
+
 ## 镜像工具
 
 「镜像工具」是单独页面，公共 `/v2` 拉取代理仍然只读。镜像工具支持：

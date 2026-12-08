@@ -77,7 +77,8 @@ async fn handle_inner(state: AppState, request: Request) -> ApiResult<Response> 
         return Err(AppError::bad_request("invalid Registry path"));
     }
 
-    let resolved = route_registry_path(&state, request.uri()).await?;
+    let host = request_host(request.uri(), request.headers());
+    let resolved = route_registry_path(&state, request.uri(), host.as_deref()).await?;
     let upstream_path = resolved.upstream_path;
     let registry_route_id = resolved.route.id;
     let nodes = state
@@ -1716,7 +1717,11 @@ struct ResolvedRegistryPath {
     route: registry_route::Model,
 }
 
-async fn route_registry_path(state: &AppState, uri: &http::Uri) -> ApiResult<ResolvedRegistryPath> {
+async fn route_registry_path(
+    state: &AppState,
+    uri: &http::Uri,
+    host: Option<&str>,
+) -> ApiResult<ResolvedRegistryPath> {
     let path = uri.path();
     let Some(rest) = path.strip_prefix("/v2/") else {
         let route = require_enabled_route(state.registry_routes.default_route().await?)?;
@@ -1749,6 +1754,10 @@ async fn route_registry_path(state: &AppState, uri: &http::Uri) -> ApiResult<Res
             .ok_or_else(|| AppError::bad_request("Registry route has no repository"))?
             .to_owned();
         route
+    } else if let Some(route) = host_routed_registry(state, host).await? {
+        // 访问主机名自带命名空间（`ghcr.12725500.xyz`）时，路径就是上游路径原样，
+        // 不做前缀剥离，也不再要求客户端写 `/ghcr`。
+        route
     } else {
         state.registry_routes.default_route().await?
     };
@@ -1770,6 +1779,54 @@ async fn route_registry_path(state: &AppState, uri: &http::Uri) -> ApiResult<Res
         upstream_path: normalized,
         route,
     })
+}
+
+/// 客户端访问 Registry 用的主机名：HTTP/2 从 `:authority` 取，HTTP/1.1 从 `Host` 头取。
+fn request_host(uri: &http::Uri, headers: &HeaderMap) -> Option<String> {
+    if let Some(authority) = uri.authority() {
+        return Some(authority.as_str().to_owned());
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// 用访问主机名的首段解析仓库路由。
+///
+/// 只有配置了 `DONKEY_REGISTRY_HOST_SUFFIX` 才启用；标签命中不到任何路由时返回
+/// `None`，让调用方回落到路径前缀 / 默认路由的老逻辑。
+async fn host_routed_registry(
+    state: &AppState,
+    host: Option<&str>,
+) -> ApiResult<Option<registry_route::Model>> {
+    let (Some(suffix), Some(host)) = (state.config.registry_host_suffix.as_deref(), host) else {
+        return Ok(None);
+    };
+    let Some(label) = host_label(host, suffix) else {
+        return Ok(None);
+    };
+    let key = match label.as_str() {
+        // Docker Hub 的别名，方便写成 `hub.<suffix>` 或 `docker.<suffix>`。
+        "docker" | "hub" => crate::registry_routes::DOCKER_HUB_ROUTE_KEY,
+        other => other,
+    };
+    state.registry_routes.by_key(key).await
+}
+
+/// 从 `ghcr.12725500.xyz:5443` 里取出手写标签 `ghcr`。
+///
+/// 只接受单层标签：更深的子域（`a.b.12725500.xyz`）与主机名本身等于后缀的情况都
+/// 返回 `None`，避免把普通仓库路径误判成路由。
+fn host_label(host: &str, suffix: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.');
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let prefix = host.strip_suffix(suffix)?;
+    let label = prefix.strip_suffix('.')?;
+    if label.is_empty() || label.contains('.') {
+        return None;
+    }
+    Some(label.to_owned())
 }
 
 fn require_enabled_route(route: registry_route::Model) -> ApiResult<registry_route::Model> {
@@ -1845,7 +1902,9 @@ mod tests {
     use crate::{
         Config,
         nodes::NodeInput,
-        registry_routes::{DOCKER_HUB_ROUTE_ID, GHCR_ROUTE_ID},
+        registry_routes::{
+            DOCKER_HUB_ROUTE_ID, DOCKER_HUB_ROUTE_KEY, GHCR_ROUTE_ID, GHCR_ROUTE_KEY,
+        },
     };
     use sea_orm::{ActiveModelTrait, IntoActiveModel};
 
@@ -1877,7 +1936,7 @@ mod tests {
         let uri: http::Uri = "/v2/ghcr/org/image/manifests/latest?ns=value"
             .parse()
             .unwrap();
-        let resolved = route_registry_path(&state, &uri).await.unwrap();
+        let resolved = route_registry_path(&state, &uri, None).await.unwrap();
         assert_eq!(
             resolved.upstream_path,
             "/v2/org/image/manifests/latest?ns=value"
@@ -1885,19 +1944,21 @@ mod tests {
         assert_eq!(resolved.route.id, GHCR_ROUTE_ID);
 
         let short: http::Uri = "/v2/nginx/manifests/latest".parse().unwrap();
-        let resolved = route_registry_path(&state, &short).await.unwrap();
+        let resolved = route_registry_path(&state, &short, None).await.unwrap();
         assert_eq!(resolved.upstream_path, "/v2/library/nginx/manifests/latest");
         assert_eq!(resolved.route.id, DOCKER_HUB_ROUTE_ID);
 
         let ghcr_short: http::Uri = "/v2/ghcr/nginx/manifests/latest".parse().unwrap();
-        let resolved = route_registry_path(&state, &ghcr_short).await.unwrap();
+        let resolved = route_registry_path(&state, &ghcr_short, None)
+            .await
+            .unwrap();
         assert_eq!(resolved.upstream_path, "/v2/nginx/manifests/latest");
 
         let mut disabled = node.node.clone();
         disabled.enabled = false;
         disabled.updated_at = chrono::Utc::now();
         crate::db::save_node(&state.db, disabled).await.unwrap();
-        let resolved = route_registry_path(&state, &uri).await.unwrap();
+        let resolved = route_registry_path(&state, &uri, None).await.unwrap();
         assert_eq!(resolved.route.id, GHCR_ROUTE_ID);
         assert_eq!(
             resolved.upstream_path,
@@ -1912,7 +1973,7 @@ mod tests {
             .await
             .unwrap();
         let uri: http::Uri = "/v2/ghcr/org/image/manifests/latest".parse().unwrap();
-        let resolved = route_registry_path(&state, &uri).await.unwrap();
+        let resolved = route_registry_path(&state, &uri, None).await.unwrap();
         assert_eq!(resolved.route.id, GHCR_ROUTE_ID);
 
         let response = handle_inner(
@@ -1930,7 +1991,7 @@ mod tests {
         let mut disabled = route.into_active_model();
         disabled.enabled = sea_orm::ActiveValue::Set(false);
         disabled.update(&state.db).await.unwrap();
-        let error = route_registry_path(&state, &uri).await.unwrap_err();
+        let error = route_registry_path(&state, &uri, None).await.unwrap_err();
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -2013,7 +2074,7 @@ mod tests {
         let uri: http::Uri = "/v2/team/manifests/blobs/tags/image/tags/list?n=10"
             .parse()
             .unwrap();
-        let resolved = route_registry_path(&state, &uri).await.unwrap();
+        let resolved = route_registry_path(&state, &uri, None).await.unwrap();
         assert_eq!(resolved.route.id, DOCKER_HUB_ROUTE_ID);
         assert_eq!(
             resolved.upstream_path,
@@ -2021,7 +2082,7 @@ mod tests {
         );
 
         let short: http::Uri = "/v2/busybox/manifests/latest?source=test".parse().unwrap();
-        let resolved = route_registry_path(&state, &short).await.unwrap();
+        let resolved = route_registry_path(&state, &short, None).await.unwrap();
         assert_eq!(
             resolved.upstream_path,
             "/v2/library/busybox/manifests/latest?source=test"
@@ -2192,5 +2253,89 @@ mod tests {
         assert!(!manifest_reference_is_digest(
             "/v2/library/alpine/tags/list"
         ));
+    }
+
+    #[test]
+    fn extracts_single_host_label_before_the_suffix() {
+        let suffix = "12725500.xyz";
+        assert_eq!(
+            host_label("ghcr.12725500.xyz:5443", suffix).as_deref(),
+            Some("ghcr")
+        );
+        assert_eq!(
+            host_label("GHCR.12725500.xyz.", suffix).as_deref(),
+            Some("ghcr")
+        );
+        // 更深一层子域、只有后缀本身、以及别的域名都不算。
+        assert_eq!(host_label("a.b.12725500.xyz", suffix), None);
+        assert_eq!(host_label("12725500.xyz", suffix), None);
+        assert_eq!(host_label("registry.example.com", suffix), None);
+        assert_eq!(host_label("192.168.66.66:5443", suffix), None);
+    }
+
+    async fn state_with_host_suffix(suffix: Option<&str>) -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(directory.path().to_owned());
+        config.registry_host_suffix = suffix.map(str::to_owned);
+        let state = AppState::new(config).await.unwrap();
+        (directory, state)
+    }
+
+    #[tokio::test]
+    async fn routes_by_public_host_suffix_without_path_prefix() {
+        let (_directory, state) = state_with_host_suffix(Some("12725500.xyz")).await;
+        let uri: http::Uri = "/v2/victoralvesf/aonsoku/manifests/latest".parse().unwrap();
+
+        let resolved = route_registry_path(&state, &uri, Some("ghcr.12725500.xyz:5443"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.route.key, GHCR_ROUTE_KEY);
+        assert_eq!(
+            resolved.upstream_path,
+            "/v2/victoralvesf/aonsoku/manifests/latest"
+        );
+
+        // Docker Hub 的别名主机，仓库单段时仍然补 `library/`。
+        let hub_uri: http::Uri = "/v2/alpine/manifests/latest".parse().unwrap();
+        let resolved = route_registry_path(&state, &hub_uri, Some("hub.12725500.xyz"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.route.key, DOCKER_HUB_ROUTE_KEY);
+        assert_eq!(
+            resolved.upstream_path,
+            "/v2/library/alpine/manifests/latest"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_host_label_falls_back_to_path_prefix_and_default() {
+        let (_directory, state) = state_with_host_suffix(Some("12725500.xyz")).await;
+
+        // 老写法：普通主机名 + 路径前缀仍然走 ghcr。
+        let prefixed: http::Uri = "/v2/ghcr/org/image/manifests/latest".parse().unwrap();
+        let resolved = route_registry_path(&state, &prefixed, Some("registry.12725500.xyz:5443"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.route.key, GHCR_ROUTE_KEY);
+        assert_eq!(resolved.upstream_path, "/v2/org/image/manifests/latest");
+
+        // 认不出的标签一律回落默认路由，避免把普通仓库路径当成命名空间。
+        let plain: http::Uri = "/v2/owner/image/manifests/latest".parse().unwrap();
+        let resolved = route_registry_path(&state, &plain, Some("a.b.12725500.xyz"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.route.key, DOCKER_HUB_ROUTE_KEY);
+        assert_eq!(resolved.upstream_path, "/v2/owner/image/manifests/latest");
+    }
+
+    #[tokio::test]
+    async fn host_routing_is_off_without_a_configured_suffix() {
+        let (_directory, state) = state_with_host_suffix(None).await;
+        let uri: http::Uri = "/v2/owner/image/manifests/latest".parse().unwrap();
+        let resolved = route_registry_path(&state, &uri, Some("ghcr.12725500.xyz"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.route.key, DOCKER_HUB_ROUTE_KEY);
+        assert_eq!(resolved.upstream_path, "/v2/owner/image/manifests/latest");
     }
 }
