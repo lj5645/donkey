@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 允许在任意分支上手动跑一次完整校验（API 或 UI 触发均可）。
+  workflow_dispatch:
 
 permissions:
   contents: read

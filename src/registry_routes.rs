@@ -153,6 +153,14 @@ impl RegistryRouteService {
             .await?)
     }
 
+    /// 按稳定的 route key 查路由，用于「访问主机名首段即命名空间」的解析。
+    pub async fn by_key(&self, key: &str) -> ApiResult<Option<registry_route::Model>> {
+        Ok(registry_route::Entity::find()
+            .filter(registry_route::Column::Key.eq(key))
+            .one(&self.db)
+            .await?)
+    }
+
     pub async fn default_route(&self) -> ApiResult<registry_route::Model> {
         registry_route::Entity::find()
             .filter(registry_route::Column::IsDefault.eq(true))
