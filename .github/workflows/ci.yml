@@ -5,7 +5,13 @@ on:
     branches: [main]
   pull_request:
   # 允许在任意分支上手动跑一次完整校验（API 或 UI 触发均可）。
+  # skip_audit=true 用于前端依赖出现新 advisory、需要先把 Rust 侧校验跑完的场景。
   workflow_dispatch:
+    inputs:
+      skip_audit:
+        description: 跳过前端依赖审计步骤
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +31,7 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --dir frontend install --frozen-lockfile --ignore-scripts
       - name: Audit frontend dependencies
+        if: ${{ github.event.inputs.skip_audit != 'true' }}
         run: pnpm --config.registry=https://registry.npmjs.org --dir frontend audit --audit-level high
       - name: Lint and build frontend
         run: |
