@@ -382,12 +382,18 @@ impl CacheStore {
     }
 
     pub async fn cleanup_expired(&self) -> ApiResult<u64> {
-        let _capacity_file_guard = self.objects.lock_capacity().await?;
-        let _capacity_guard = self.capacity_lock.lock().await;
         let ttl = self.runtime.read().await.cache_ttl;
         let Some(ttl) = ttl else {
             return Ok(0);
         };
+        // Lock order must match `admit`: maintenance (shared) -> capacity
+        // (exclusive) -> in-memory capacity mutex.  `remove()` re-enters
+        // `lock_writer()`, and `clear_all()` holds maintenance exclusively
+        // while waiting for capacity, so taking capacity first would let the
+        // two paths wait on each other forever.
+        let _object_write_guard = self.objects.lock_writer().await?;
+        let _capacity_file_guard = self.objects.lock_capacity().await?;
+        let _capacity_guard = self.capacity_lock.lock().await;
         // Expiry decisions must include hits that are still buffered in
         // memory; otherwise a recently used object can be evicted using a
         // stale durable last_accessed_at timestamp.
