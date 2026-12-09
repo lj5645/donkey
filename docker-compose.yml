@@ -1,7 +1,7 @@
 services:
   donkey:
     build: .
-    image: ghcr.io/ca-x/donkey:latest
+    image: ghcr.io/lj5645/donkey:latest
     container_name: donkey
     restart: unless-stopped
     ports:

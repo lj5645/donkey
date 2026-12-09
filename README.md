@@ -53,7 +53,7 @@ Donkey 是一个 Rust 编写的 OCI / Docker Registry 拉取代理。它支持�
 > **v0.2.0 数据要求：** 必须使用干净的 SQLite 数据库，不能原地复用 v0.1 的数据库。升级前先停止 Donkey 并备份 `/data`，然后使用新的空数据卷（或清空数据库文件）启动，再在管理界面重新配置用户、Registry 命名空间和节点。缓存文件可另行保留，但不要把旧 `donkey.db` 带入 v0.2.0。
 
 ```bash
-git clone https://github.com/ca-x/donkey.git
+git clone https://github.com/lj5645/donkey.git
 cd donkey
 cp .env.example .env
 ```
@@ -86,7 +86,7 @@ openssl rand -hex 32
 docker compose up -d
 ```
 
-GHCR 首次创建的 package 默认可能是 private。组织所有者可以在 GitHub Package settings 将 `ca-x/donkey` 改为 Public；修改前先执行 `docker login ghcr.io`，或保留 Compose 的本地 `build: .` 从源码构建。
+GHCR 首次创建的 package 默认可能是 private。仓库所有者可以在 GitHub Package settings 将 `lj5645/donkey` 改为 Public；修改前先执行 `docker login ghcr.io`，或保留 Compose 的本地 `build: .` 从源码构建。
 
 管理界面默认位于 `http://127.0.0.1:5003/login`，Registry 默认监听 `5443`。初始化变量只在用户表为空时创建管理员；重启不会覆盖已有密码或角色。Compose 用 `DONKEY_ADMIN_EXTERNAL_LOOPBACK=true` 声明容器端口只映射到宿主 loopback；如果修改端口映射使管理端离开本机，必须删除该声明、通过 HTTPS 反向代理提供，并设置 `DONKEY_ADMIN_EXTERNAL_TLS=true`。
 
@@ -245,14 +245,14 @@ docker pull donkey.example.com/ghcr/owner/image:tag
 Linux：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ca-x/donkey/main/scripts/helper.sh \
+curl -fsSL https://raw.githubusercontent.com/lj5645/donkey/main/scripts/helper.sh \
   | sudo sh -s -- configure --url https://registry.example.com --username registry-user
 ```
 
 macOS：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ca-x/donkey/main/scripts/helper.sh \
+curl -fsSL https://raw.githubusercontent.com/lj5645/donkey/main/scripts/helper.sh \
   | sh -s -- configure --url https://registry.example.com --username registry-user
 ```
 
@@ -261,7 +261,7 @@ Windows PowerShell：
 ```powershell
 $env:DONKEY_URL = 'https://registry.example.com'
 $env:DONKEY_USERNAME = 'registry-user'
-irm https://raw.githubusercontent.com/ca-x/donkey/main/scripts/helper.ps1 | iex
+irm https://raw.githubusercontent.com/lj5645/donkey/main/scripts/helper.ps1 | iex
 ```
 
 Helper 会先备份已有配置，只合并镜像源字段。可以先加 `--dry-run` 查看改动。Linux / macOS 使用以下命令恢复备份：
@@ -284,7 +284,7 @@ docker pull registry.example.com/library/alpine:latest
 Helper 也可以只输出临时命令：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ca-x/donkey/main/scripts/helper.sh \
+curl -fsSL https://raw.githubusercontent.com/lj5645/donkey/main/scripts/helper.sh \
   | sh -s -- temporary --url https://registry.example.com
 ```
 

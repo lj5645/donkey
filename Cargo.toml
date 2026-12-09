@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94"
 description = "Multi-source OCI registry accelerator and cache"
 license = "MIT"
-repository = "https://github.com/ca-x/donkey"
+repository = "https://github.com/lj5645/donkey"
 
 [dependencies]
 anyhow = "1.0"
