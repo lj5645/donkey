@@ -6,7 +6,9 @@
 
 Donkey 是一个 Rust 编写的 OCI / Docker Registry 拉取代理。它支持多上游分片下载、Bearer 认证交换、内容缓存、CONNECT 隧道和 Web 管理界面。前端编译后嵌入二进制，运行时不需要 Node.js。
 
-> 本项目参考 KSpeeder 的公开功能说明重新设计，与 KSpeeder、LinkEase 和 Docker Inc. 无隶属关系，也不包含其闭源代码。
+> 独立维护的仓库，镜像发布在 `ghcr.io/lj5645/donkey`。项目最初派生自 `ca-x/donkey` 的公开实现，2026-12 起由本仓库自行维护与发布，详见[项目沿革](#项目沿革与维护状态)。
+
+> 设计上参考 KSpeeder 的公开功能说明，与 KSpeeder、LinkEase 和 Docker Inc. 无隶属关系，也不包含其闭源代码。
 
 ![暗色概览](docs/images/dashboard-dark.png)
 
@@ -47,6 +49,29 @@ Donkey 是一个 Rust 编写的 OCI / Docker Registry 拉取代理。它支持�
 - 免拉取镜像信息预览、镜像内容浏览、单文件下载、Docker/OCI 离线包、跨 Registry 增量复制和 Cron 同步。
 - React + Mantine 管理界面，中英文、浅色 / 暗色主题和移动端布局。
 - Linux amd64 / arm64、Windows amd64、macOS arm64 二进制和多架构容器构建。
+- 可按访问主机名首段选择 Registry：`ghcr.example.com/owner/image` 等价于 `registry.example.com/ghcr/owner/image`，不必再写自造命名空间前缀。
+
+## 项目沿革与维护状态
+
+- **来源**：代码库最早派生自 `ca-x/donkey` 的公开实现（MIT）。上游最后一条提交停在 2026-10-22，之后不再接受改动。
+- **现状**：本仓库自 2026-12 起独立维护，`main` 是唯一发布线；镜像、文档、helper 脚本和 `Cargo.toml` 元数据都指向本仓库，不再依赖上游。
+- **相对上游的差异**（截至 v0.4.1）：
+  - 媒体类型降级（`DONKEY_MEDIA_TYPE_FALLBACK`）：只改写按 tag 取到的 manifest；按 digest 取时逐字节透传，改写后移除失效的 `ETag` 与 `Docker-Content-Digest`；多行 `Accept` 合并后转发。
+  - 按访问主机名首段路由 Registry（`DONKEY_REGISTRY_HOST_SUFFIX`）。
+  - 修掉缓存清理与「清空缓存」之间的锁序互等（配置 `DONKEY_CACHE_TTL` 时会撞上）。
+  - CI 支持 `workflow_dispatch`，可用 `skip_audit` 只跑 fmt / clippy / test。
+- **发布**：`main` 每次构建产出 `ghcr.io/lj5645/donkey:{版本}.{构建号}`，并更新 `latest`、`main` 两个标签。
+
+## 版本与镜像
+
+| 项 | 值 |
+| --- | --- |
+| 当前版本 | `0.4.1`（见 `Cargo.toml`） |
+| 镜像 | `ghcr.io/lj5645/donkey:latest`、`:main`、`:0.4.1`、`:0.4.1.N` |
+| 平台 | `linux/amd64`、`linux/arm64` |
+| 二进制 | Release 按 tag 产出 Linux / Windows / macOS |
+
+固定版本部署建议用 `:{版本}.{构建号}` 或 digest，避免 `latest` 漂移。
 
 ## Docker Compose
 
@@ -394,7 +419,9 @@ cargo test --locked --all-targets
 
 ## English summary
 
-Donkey is a Rust OCI Registry pull-through proxy with multi-source Range downloads, digest verification, filesystem caching, encrypted Registry credentials, local/OIDC administration sessions, image extraction/export/copy tools, CONNECT tunneling, and an embedded React console. v0.2.0 requires a clean SQLite database. Docker Hub uses the root namespace (`registry.example.com/library/alpine`), while GHCR uses the built-in `/ghcr` namespace (`registry.example.com/ghcr/owner/image`); Docker daemon `registry-mirrors` normally applies only to Docker Hub. See `.env.example` for deployment settings.
+Donkey is a self-hosted Rust OCI Registry pull-through proxy, maintained in this repository (originally derived from `ca-x/donkey`; upstream is no longer active).
+
+It provides multi-source Range downloads, digest verification, filesystem caching, encrypted Registry credentials, local/OIDC administration sessions, image extraction/export/copy tools, CONNECT tunneling, and an embedded React console. v0.2.0 requires a clean SQLite database. Docker Hub uses the root namespace (`registry.example.com/library/alpine`), while GHCR uses the built-in `/ghcr` namespace (`registry.example.com/ghcr/owner/image`); Docker daemon `registry-mirrors` normally applies only to Docker Hub. With `DONKEY_REGISTRY_HOST_SUFFIX` set, `ghcr.example.com/owner/image` also works and routes by host name instead of requiring the `/ghcr` path prefix. See `.env.example` for deployment settings.
 
 ## License
 
