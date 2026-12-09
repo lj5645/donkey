@@ -536,7 +536,12 @@ mod tests {
         .build()
         .unwrap();
 
-        let forwarded = request.headers().get(header::ACCEPT).unwrap().to_str().unwrap();
+        let forwarded = request
+            .headers()
+            .get(header::ACCEPT)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(forwarded.contains("manifest.v2+json"));
         assert!(forwarded.contains("image.manifest.v1+json"));
         assert!(forwarded.contains("image.index.v1+json"));
