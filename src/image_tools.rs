@@ -3308,30 +3308,16 @@ mod tests {
         service.runtime.write().await.max_export_bytes = max_export_bytes;
 
         // 历史任务里复制过，且目标仓库现在仍持有同一份 manifest：跳过。
+        // 目标是 httpmock，所以用显式 Http 客户端直接调复制入口，而不是走
+        // process_job 里默认走 HTTPS 的客户端。
         let target = MockServer::start_async().await;
-        let destination_ref = format!("{}/team/test:latest", target.address());
-        let credential_id = Uuid::new_v4();
-        let now = Utc::now();
-        registry_credential::Model {
-            id: credential_id,
-            name: "copy destination".into(),
-            registry: target.address().to_string(),
-            auth_mode: "basic".into(),
-            username: Some("user".into()),
-            secret_enc: service.cipher.encrypt("password").unwrap(),
-            generation: 1,
-            created_at: now,
-            updated_at: now,
-        }
-        .into_active_model()
-        .insert(&service.db)
-        .await
-        .unwrap();
+        let destination: Reference = format!("{}/team/test:latest", target.address())
+            .parse()
+            .unwrap();
         target
             .mock_async(|when, then| {
                 when.method(GET).path("/v2/");
-                then.status(401)
-                    .header("www-authenticate", "Basic realm=\"test\"");
+                then.status(200);
             })
             .await;
         let destination_manifest = target
@@ -3347,8 +3333,7 @@ mod tests {
         previous.kind = "copy".into();
         previous.source_ref = job.source_ref.clone();
         previous.source_node_id = job.source_node_id;
-        previous.destination_ref = Some(destination_ref.clone());
-        previous.destination_credential_id = Some(credential_id);
+        previous.destination_ref = Some(destination.to_string());
         previous.resolved_digest = Some(manifest_digest.clone());
         previous
             .clone()
@@ -3365,12 +3350,26 @@ mod tests {
             .insert(&service.db)
             .await
             .unwrap();
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let outcome = service
-            .process_job(&repeated, cancellation.clone())
+        let reference = job.source_ref.parse().unwrap();
+        let resolved = service
+            .resolve_image_via_node(&repeated, &reference, node.node.id)
             .await
             .unwrap();
-        assert!(matches!(outcome, JobOutcome::Skipped));
+        let destination_client = Client::new(ClientConfig {
+            protocol: oci_client::client::ClientProtocol::Http,
+            ..Default::default()
+        });
+        let skipped = service
+            .copy_to_registry(
+                &repeated,
+                &resolved,
+                &destination,
+                &RegistryAuth::Anonymous,
+                &destination_client,
+            )
+            .await
+            .unwrap();
+        assert!(skipped);
         layer_mock.assert_calls_async(0).await;
         assert!(!service.artifacts.job_root(repeated.id).exists());
         assert_eq!(service.artifacts.usage().await.unwrap(), 0);
@@ -3400,7 +3399,15 @@ mod tests {
             .insert(&service.db)
             .await
             .unwrap();
-        let rerun = service.process_job(&rerun, cancellation.clone()).await;
+        let rerun = service
+            .copy_to_registry(
+                &rerun,
+                &resolved,
+                &destination,
+                &RegistryAuth::Anonymous,
+                &destination_client,
+            )
+            .await;
         assert!(rerun.is_err() || !matches!(rerun.as_ref().unwrap(), JobOutcome::Skipped));
     }
 

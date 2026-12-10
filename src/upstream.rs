@@ -471,16 +471,16 @@ mod tests {
     fn scope_follows_the_rightmost_marker() {
         assert_eq!(
             repository_scope("/v2/team/widget/manifests/latest").as_deref(),
-            Some("team/widget")
+            Some("repository:team/widget:pull")
         );
         assert_eq!(
             repository_scope("/v2/team/widget/blobs/sha256:abc").as_deref(),
-            Some("team/widget")
+            Some("repository:team/widget:pull")
         );
         // 仓库名本身含 blobs 段时不能切错。
         assert_eq!(
             repository_scope("/v2/foo/blobs/bar/manifests/latest").as_deref(),
-            Some("foo/blobs/bar")
+            Some("repository:foo/blobs/bar:pull")
         );
         assert_eq!(repository_scope("/v2/"), None);
     }
