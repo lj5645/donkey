@@ -327,8 +327,13 @@ impl CacheStore {
     }
 
     pub async fn clear_all(&self) -> ApiResult<u64> {
+        // 每个正在下载或正在被读取的 Blob 都持有 maintenance 的共享锁，
+        // 所以这里拿不到排他锁是常态。以前返回 Ok(0)，界面会提示「已清空」
+        // 但实际什么都没删；现在明确报冲突，等传输结束后重试即可。
         let Some(_maintenance_guard) = self.objects.try_lock_maintenance().await? else {
-            return Ok(0);
+            return Err(AppError::conflict(
+                "cache is in use by active transfers; retry after they finish",
+            ));
         };
         let _capacity_file_guard = self.objects.lock_capacity().await?;
         let _capacity_guard = self.capacity_lock.lock().await;
@@ -843,7 +848,11 @@ mod tests {
         tokio::fs::write(&partial, b"active partial").await.unwrap();
         let lease = cache.lock(&key).await.unwrap();
 
-        assert_eq!(cache.clear_all().await.unwrap(), 0);
+        // 有传输在进行时不能假装清空成功。
+        assert!(matches!(
+            cache.clear_all().await,
+            Err(AppError::Conflict(_))
+        ));
         assert!(object.path.exists());
         assert!(partial.exists());
         assert!(
