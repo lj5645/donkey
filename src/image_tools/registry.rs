@@ -138,7 +138,7 @@ impl<'a> DestinationRegistryAdapter<'a> {
     pub(super) async fn manifest_digest(&self) -> ApiResult<Option<String>> {
         match self
             .client
-            .pull_image_manifest_and_list_digest(&self.reference, self.auth)
+            .pull_image_manifest_and_list_digest(self.reference, self.auth)
             .await
         {
             Ok((_, digest, _)) => Ok(Some(digest)),

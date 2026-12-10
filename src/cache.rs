@@ -501,6 +501,7 @@ fn retention_score(entry: &CacheRecord, now: chrono::DateTime<Utc>, policy: Cach
 mod tests {
     use super::CacheStore;
     use crate::Config;
+    use crate::error::AppError;
     use futures_util::future::try_join_all;
     use sea_orm::{ActiveModelTrait, ActiveValue, EntityTrait};
     use std::sync::Arc;
