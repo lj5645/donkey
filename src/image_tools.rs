@@ -659,13 +659,9 @@ impl ImageTools {
             .await?;
         self.check_cancelled(job.id).await?;
         if JobKind::parse(&job.kind) == Some(JobKind::Copy) {
-            if self
-                .copy_already_completed(job, &resolved.pulled.digest)
-                .await?
-            {
+            if self.copy_image(job, &resolved).await? {
                 return Ok(JobOutcome::Skipped);
             }
-            self.copy_image(job, &resolved).await?;
         } else {
             let prepared = self.prepare_resolved_image(job, resolved).await?;
             match JobKind::parse(&job.kind) {
@@ -1131,7 +1127,8 @@ impl ImageTools {
         ))
     }
 
-    async fn copy_image(&self, job: &image_job::Model, image: &ResolvedImage) -> ApiResult<()> {
+    /// 返回 `true` 表示目标已经持有同一份镜像，本次无需复制。
+    async fn copy_image(&self, job: &image_job::Model, image: &ResolvedImage) -> ApiResult<bool> {
         self.set_stage(job.id, "copying").await?;
         let destination_raw = job
             .destination_ref
@@ -1158,12 +1155,19 @@ impl ImageTools {
         destination: &Reference,
         auth: &RegistryAuth,
         client: &Client,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<bool> {
         let destination = DestinationRegistryAdapter::new(client, destination, auth);
         destination.authenticate().await?;
 
         let image_manifest = &image.pulled.manifest;
         let total = image_size(image_manifest);
+        if self
+            .copy_already_completed(job, &image.pulled.digest, &destination)
+            .await?
+        {
+            self.set_progress(job.id, "copying", total, total).await?;
+            return Ok(true);
+        }
         self.set_progress(job.id, "copying", 0, total).await?;
         let mut progress = 0u64;
         for layer in &image_manifest.layers {
@@ -1210,15 +1214,21 @@ impl ImageTools {
         }
         self.check_cancelled(job.id).await?;
         destination.push_manifest(image_manifest.clone()).await?;
-        self.set_progress(job.id, "copying", total, total).await
+        self.set_progress(job.id, "copying", total, total).await?;
+        Ok(false)
     }
 
+    /// 历史任务里复制过且目标仓库现在仍持有同一份 manifest 才算完成。
+    ///
+    /// 只看历史记录会在目标端清理镜像后把同步任务永久标成 Skipped；
+    /// 目标端不可达或拉取失败时按「未完成」处理，走正常复制。
     async fn copy_already_completed(
         &self,
         job: &image_job::Model,
         digest: &str,
+        destination: &DestinationRegistryAdapter<'_>,
     ) -> ApiResult<bool> {
-        Ok(image_job::Entity::find()
+        let recorded = image_job::Entity::find()
             .filter(image_job::Column::Id.ne(job.id))
             .filter(image_job::Column::Kind.eq("copy"))
             .filter(image_job::Column::Status.eq("completed"))
@@ -1227,7 +1237,8 @@ impl ImageTools {
             .filter(image_job::Column::ResolvedDigest.eq(digest))
             .one(&self.db)
             .await?
-            .is_some())
+            .is_some();
+        Ok(recorded && destination.manifest_digest().await?.as_deref() == Some(digest))
     }
 
     async fn credential_auth(&self, id: Uuid, expected_registry: &str) -> ApiResult<RegistryAuth> {
@@ -3296,11 +3307,48 @@ mod tests {
         assert!(!service.artifacts.job_root(job.id).exists());
         service.runtime.write().await.max_export_bytes = max_export_bytes;
 
+        // 历史任务里复制过，且目标仓库现在仍持有同一份 manifest：跳过。
+        let target = MockServer::start_async().await;
+        let destination_ref = format!("{}/team/test:latest", target.address());
+        let credential_id = Uuid::new_v4();
+        let now = Utc::now();
+        registry_credential::Model {
+            id: credential_id,
+            name: "copy destination".into(),
+            registry: target.address().to_string(),
+            auth_mode: "basic".into(),
+            username: Some("user".into()),
+            secret_enc: service.cipher.encrypt("password").unwrap(),
+            generation: 1,
+            created_at: now,
+            updated_at: now,
+        }
+        .into_active_model()
+        .insert(&service.db)
+        .await
+        .unwrap();
+        target
+            .mock_async(|when, then| {
+                when.method(GET).path("/v2/");
+                then.status(401)
+                    .header("www-authenticate", "Basic realm=\"test\"");
+            })
+            .await;
+        let destination_manifest = target
+            .mock_async(|when, then| {
+                when.method(GET).path("/v2/team/test/manifests/latest");
+                then.status(200)
+                    .header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .header("docker-content-digest", &manifest_digest)
+                    .body(serde_json::to_vec(&manifest).unwrap());
+            })
+            .await;
         let mut previous = test_job(JobStatus::Completed, None);
         previous.kind = "copy".into();
         previous.source_ref = job.source_ref.clone();
         previous.source_node_id = job.source_node_id;
-        previous.destination_ref = Some("registry.example/team/test:latest".into());
+        previous.destination_ref = Some(destination_ref.clone());
+        previous.destination_credential_id = Some(credential_id);
         previous.resolved_digest = Some(manifest_digest.clone());
         previous
             .clone()
@@ -3317,8 +3365,9 @@ mod tests {
             .insert(&service.db)
             .await
             .unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
         let outcome = service
-            .process_job(&repeated, tokio_util::sync::CancellationToken::new())
+            .process_job(&repeated, cancellation.clone())
             .await
             .unwrap();
         assert!(matches!(outcome, JobOutcome::Skipped));
@@ -3338,6 +3387,21 @@ mod tests {
         manifest_mock.assert_calls_async(3).await;
         config_mock.assert_calls_async(3).await;
         layer_mock.assert_async().await;
+
+        // 目标仓库已经没有这份镜像时不能凭历史记录跳过：必须重新复制，
+        // 这里目标端没有上传接口，所以复制会以错误结束而不是 Skipped。
+        destination_manifest.delete_async().await;
+        let mut rerun = repeated.clone();
+        rerun.id = Uuid::new_v4();
+        rerun.status = "pending".into();
+        rerun
+            .clone()
+            .into_active_model()
+            .insert(&service.db)
+            .await
+            .unwrap();
+        let rerun = service.process_job(&rerun, cancellation.clone()).await;
+        assert!(rerun.is_err() || !matches!(rerun.as_ref().unwrap(), JobOutcome::Skipped));
     }
 
     #[tokio::test]

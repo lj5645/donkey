@@ -369,6 +369,7 @@ impl NodeService {
         node.cf_preferred = input.cf_preferred;
         node.connect_ip_type = normalize_connect_ip_type(&input.connect_ip_type)?.to_owned();
         node.connect_ip = input.connect_ip;
+        let previous_auth_mode = node.auth_mode.clone();
         node.auth_mode = normalized_auth_mode(&input.auth_mode)?.to_owned();
         node.auth_username = trimmed(input.auth_username);
         node.auth_header = normalized_header(input.auth_header)?;
@@ -376,6 +377,14 @@ impl NodeService {
             node.auth_secret_enc = None;
         } else if let Some(secret) = input.auth_secret.as_deref() {
             node.auth_secret_enc = self.seal_secret(&node.auth_mode, Some(secret))?;
+        } else if previous_auth_mode != node.auth_mode {
+            // 旧密文是按旧认证方式保存的。换了方式又不填新密钥，
+            // Basic 密码就会被当成 Bearer 令牌或自定义头发给上游。
+            return Err(AppError::bad_request(
+                "authentication mode changed; provide the secret again",
+            ));
+        } else if node.auth_secret_enc.is_none() {
+            return Err(AppError::bad_request("authentication secret is required"));
         }
         node.updated_at = Utc::now();
         let node = db::save_node(&self.db, node)
@@ -1123,6 +1132,66 @@ mod tests {
         assert!(!json.contains("route_prefix"));
         assert!(!json.contains("\"kind\""));
         assert_eq!(view.route.id, DOCKER_HUB_ROUTE_ID);
+    }
+
+    #[tokio::test]
+    async fn changing_auth_mode_requires_a_new_secret() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(directory.path().to_owned());
+        config.registry_auth = Some(SecretString::from("client:password"));
+        config.credential_key = Some(SecretString::from("11".repeat(32)));
+        let db = db::connect(&config.database_url).await.unwrap();
+        let service = NodeService::new(Arc::new(config), db).unwrap();
+        let input = |mode: &str, secret: Option<&str>| NodeInput {
+            name: "authenticated".into(),
+            url: "http://127.0.0.1:5000".into(),
+            registry_route_id: DOCKER_HUB_ROUTE_ID,
+            enabled: true,
+            priority: 10,
+            max_concurrency: 4,
+            cf_preferred: false,
+            connect_ip_type: "ip".into(),
+            connect_ip: None,
+            auth_mode: mode.into(),
+            auth_username: Some("1ms".into()),
+            auth_header: None,
+            auth_secret: secret.map(str::to_owned),
+        };
+        let view = service
+            .create(input("basic", Some("top-secret")))
+            .await
+            .unwrap();
+        let id = view.node.id;
+        let sealed = view.node.auth_secret_enc.clone().unwrap();
+
+        // 方式不变、不填新密钥：保留旧密文。
+        let kept = service.update(id, input("basic", None)).await.unwrap();
+        assert_eq!(kept.node.auth_secret_enc.as_deref(), Some(sealed.as_str()));
+
+        // 方式变了、不填新密钥：拒绝，避免把 Basic 密码当成别的凭据发出去。
+        assert!(matches!(
+            service.update(id, input("bearer", None)).await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // 方式变了、填了新密钥：接受。
+        let rotated = service
+            .update(id, input("bearer", Some("token-value")))
+            .await
+            .unwrap();
+        assert_eq!(rotated.node.auth_mode, "bearer");
+        assert_ne!(
+            rotated.node.auth_secret_enc.as_deref(),
+            Some(sealed.as_str())
+        );
+
+        // 改回匿名会清掉密文；再启用认证却没有密钥时必须补填。
+        let anonymous = service.update(id, input("none", None)).await.unwrap();
+        assert!(anonymous.node.auth_secret_enc.is_none());
+        assert!(matches!(
+            service.update(id, input("basic", None)).await,
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[tokio::test]

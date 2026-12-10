@@ -206,7 +206,7 @@ function NodeDialog({ opened, value, initialRouteId, routes, close }: { opened: 
       registry_route_id: (v) => routes.some((route) => route.id === v && (route.enabled || route.id === editing?.node.registry_route_id)) ? null : t('nodes.validationRoute'),
       auth_username: (v, values) => values.auth_mode === 'basic' && !v?.trim() ? t('nodes.validationUsername') : null,
       auth_header: (v, values) => values.auth_mode === 'header' && !v?.trim() ? t('nodes.validationHeader') : null,
-      auth_secret: (v, values) => !editing && values.auth_mode !== 'none' && !v ? t('nodes.validationSecret') : null,
+      auth_secret: (v, values) => values.auth_mode !== 'none' && !v && (!editing || editing.node.auth_mode !== values.auth_mode) ? t('nodes.validationSecret') : null,
     },
   })
   const [connectTargetType, setConnectTargetType] = useState<'ip' | 'domain'>(editing?.node.connect_ip_type === 'domain' ? 'domain' : 'ip')

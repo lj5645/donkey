@@ -131,6 +131,21 @@ impl<'a> DestinationRegistryAdapter<'a> {
             .map_err(oci_error)
     }
 
+    /// 目标引用当前指向的 manifest digest。
+    ///
+    /// 拉不到（镜像已删除、未授权、网络错误）一律返回 `None`，调用方按
+    /// 「目标没有这份镜像」处理，走正常复制而不是凭历史记录跳过。
+    pub(super) async fn manifest_digest(&self) -> ApiResult<Option<String>> {
+        match self
+            .client
+            .pull_image_manifest_and_list_digest(&self.reference, self.auth)
+            .await
+        {
+            Ok((_, digest, _)) => Ok(Some(digest)),
+            Err(_) => Ok(None),
+        }
+    }
+
     pub(super) async fn push_file(&self, path: &Path, digest: &str) -> ApiResult<()> {
         let stream = ReaderStream::new(File::open(path).await?)
             .map(|result| result.map_err(OciDistributionError::IoError));
