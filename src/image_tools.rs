@@ -3408,7 +3408,7 @@ mod tests {
                 &destination_client,
             )
             .await;
-        assert!(rerun.is_err() || !matches!(rerun.as_ref().unwrap(), JobOutcome::Skipped));
+        assert!(!matches!(rerun.as_ref(), Ok(true)), "{rerun:?}");
     }
 
     #[tokio::test]
