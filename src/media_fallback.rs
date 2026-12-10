@@ -158,7 +158,10 @@ pub async fn downgrade_response(response: Response) -> Response {
         return fallback_error();
     };
     if !rewrite_media_types(&mut value) {
-        return fallback_error();
+        // 上游用 OCI 的 Content-Type 返回了一份不含 OCI mediaType 的 manifest
+        // （OCI 1.0 允许省略该字段）。没有任何需要改写的内容，原样透传即可，
+        // 报 502 会把一次本来能成功的拉取变成失败。
+        return Response::from_parts(parts, Body::from(bytes));
     }
     let Ok(encoded) = serde_json::to_vec(&value) else {
         return fallback_error();
@@ -350,6 +353,27 @@ mod tests {
             downgraded.headers().get(header::CONTENT_TYPE).unwrap(),
             DOCKER_MANIFEST
         );
+    }
+
+    #[tokio::test]
+    async fn passes_through_when_there_is_nothing_to_rewrite() {
+        // OCI 1.0 允许省略 mediaType；Content-Type 是 OCI 但 body 无可改写字段时
+        // 必须原样返回，不能报 502。
+        let body = br#"{"schemaVersion":2,"manifests":[]}"#;
+        let mut response = Response::new(Body::from(body.to_vec()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(OCI_INDEX));
+        let untouched = downgrade_response(response).await;
+        assert_eq!(untouched.status(), StatusCode::OK);
+        assert_eq!(
+            untouched.headers().get(header::CONTENT_TYPE).unwrap(),
+            OCI_INDEX
+        );
+        let bytes = to_bytes(untouched.into_body(), MAX_MANIFEST_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), &body[..]);
     }
 
     #[tokio::test]

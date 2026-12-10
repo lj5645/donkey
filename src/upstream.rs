@@ -449,10 +449,12 @@ fn bearer_challenge(headers: &HeaderMap, request_path: &str) -> Option<BearerCha
 
 fn repository_scope(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/v2/")?;
-    let repository = rest
-        .split_once("/manifests/")
-        .or_else(|| rest.split_once("/blobs/"))?
-        .0;
+    // 与 registry 路由一致：取最右的标记，仓库名本身含有这些片段时才不会切错。
+    let marker = ["/manifests/", "/blobs/", "/tags/"]
+        .into_iter()
+        .filter_map(|marker| rest.rfind(marker).map(|index| (marker, index)))
+        .max_by_key(|(_, index)| *index);
+    let repository = marker.map(|(_marker, index)| &rest[..index])?;
     if repository.is_empty() {
         None
     } else {
@@ -464,6 +466,24 @@ fn repository_scope(path: &str) -> Option<String> {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn scope_follows_the_rightmost_marker() {
+        assert_eq!(
+            repository_scope("/v2/team/widget/manifests/latest").as_deref(),
+            Some("team/widget")
+        );
+        assert_eq!(
+            repository_scope("/v2/team/widget/blobs/sha256:abc").as_deref(),
+            Some("team/widget")
+        );
+        // 仓库名本身含 blobs 段时不能切错。
+        assert_eq!(
+            repository_scope("/v2/foo/blobs/bar/manifests/latest").as_deref(),
+            Some("foo/blobs/bar")
+        );
+        assert_eq!(repository_scope("/v2/"), None);
+    }
 
     #[test]
     fn parses_real_mirror_challenge() {

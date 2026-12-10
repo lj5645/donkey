@@ -73,7 +73,11 @@ async fn handle_inner(state: AppState, request: Request) -> ApiResult<Response> 
             .into_response());
     }
     let path = request.uri().path().to_owned();
-    if path.len() > 4096 || !path.starts_with("/v2") || path.contains("..") {
+    // tag 语法允许 `v1..2`，所以只拒绝恰好等于 `..` 的路径段。
+    if path.len() > 4096
+        || !path.starts_with("/v2")
+        || path.split(['/', '?']).any(|segment| segment == "..")
+    {
         return Err(AppError::bad_request("invalid Registry path"));
     }
 
@@ -90,7 +94,7 @@ async fn handle_inner(state: AppState, request: Request) -> ApiResult<Response> 
             "resolved Registry route has no enabled nodes",
         ));
     }
-    if upstream_path.contains("/blobs/") {
+    if resolved.is_blob {
         let blob_path = upstream_path
             .split_once('?')
             .map_or(upstream_path.as_str(), |(path, _)| path);
@@ -1715,6 +1719,9 @@ fn retryable_upstream_status(status: StatusCode) -> bool {
 struct ResolvedRegistryPath {
     upstream_path: String,
     route: registry_route::Model,
+    /// 路由按最右标记判定出的请求类型；Blob 判定必须与路由一致，
+    /// 否则仓库名里恰好含有 `blobs` 段的 manifest 请求会被误判。
+    is_blob: bool,
 }
 
 async fn route_registry_path(
@@ -1728,17 +1735,19 @@ async fn route_registry_path(
         return Ok(ResolvedRegistryPath {
             upstream_path: path_and_query(uri),
             route,
+            is_blob: false,
         });
     };
     let marker = ["/manifests/", "/blobs/", "/tags/"]
         .into_iter()
         .filter_map(|marker| rest.rfind(marker).map(|index| (marker, index)))
         .max_by_key(|(_, index)| *index);
-    let Some((_marker, marker_index)) = marker else {
+    let Some((marker, marker_index)) = marker else {
         let route = require_enabled_route(state.registry_routes.default_route().await?)?;
         return Ok(ResolvedRegistryPath {
             upstream_path: path_and_query(uri),
             route,
+            is_blob: false,
         });
     };
     let mut repository = rest[..marker_index].to_owned();
@@ -1778,6 +1787,7 @@ async fn route_registry_path(
     Ok(ResolvedRegistryPath {
         upstream_path: normalized,
         route,
+        is_blob: marker == "/blobs/",
     })
 }
 
@@ -2253,6 +2263,30 @@ mod tests {
         assert!(!manifest_reference_is_digest(
             "/v2/library/alpine/tags/list"
         ));
+    }
+
+    #[tokio::test]
+    async fn blob_requests_follow_the_routed_marker() {
+        let (_directory, state) = state_with_host_suffix(None).await;
+        let blob: http::Uri = "/v2/team/widget/blobs/sha256:abc".parse().unwrap();
+        assert!(
+            route_registry_path(&state, &blob, None)
+                .await
+                .unwrap()
+                .is_blob
+        );
+        // 仓库名里恰好有 blobs 段：最右标记是 manifests，所以是 manifest 请求。
+        let tricky: http::Uri = "/v2/foo/blobs/bar/manifests/latest".parse().unwrap();
+        let resolved = route_registry_path(&state, &tricky, None).await.unwrap();
+        assert!(!resolved.is_blob);
+        assert_eq!(resolved.upstream_path, "/v2/foo/blobs/bar/manifests/latest");
+        let tags: http::Uri = "/v2/foo/blobs/bar/tags/list".parse().unwrap();
+        assert!(
+            !route_registry_path(&state, &tags, None)
+                .await
+                .unwrap()
+                .is_blob
+        );
     }
 
     #[test]

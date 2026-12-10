@@ -186,7 +186,11 @@ pub fn client_for(
         .collect::<Vec<_>>();
 
     ClientBuilder::new()
-        .timeout(timeout)
+        // `timeout` 在 reqwest 里覆盖到 body 读完为止，会把「一直有进度但总时长
+        // 超过 upstream_timeout」的大 Blob 切断。调度与续传代码把这个值当作
+        // 「多久没收到数据算卡住」的预算，所以这里用 read_timeout：只在连续
+        // timeout 内读不到任何字节时才超时。
+        .read_timeout(timeout)
         .connect_timeout(timeout.min(std::time::Duration::from_secs(10)))
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
