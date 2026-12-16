@@ -12,7 +12,7 @@ use crate::{
     config::SchedulerPolicy,
     nodes::NodeView,
     resource_budget::NodeCapacity,
-    scheduling::{ScheduleCandidate, ScheduleContext, SchedulerAlgorithm},
+    scheduling::{ScheduleCandidate, ScheduleContext, SchedulerAlgorithm, projected_cost},
 };
 
 pub(crate) use crate::resource_budget::NodeLease;
