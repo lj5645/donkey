@@ -1781,6 +1781,66 @@ mod proxy_integration {
         }
 
         #[tokio::test]
+        async fn streaming_parallel_stalled_chunk_fails_over_to_another_node() {
+            // 一个节点的 Range 请求只回响应头、不吐数据：分片必须在无进展超时后
+            // 放弃它并换节点，而不是让整个流一直等下去（顺序路径早已有 30s 上限）。
+            let bytes = b"0123456789abcdef".to_vec();
+            let stalled = Fixture::start(
+                FixtureBehavior::EmptyRangeBody(std::time::Duration::from_secs(30)),
+                bytes.clone(),
+            )
+            .await;
+            let healthy = Fixture::start(FixtureBehavior::ValidRange, bytes.clone()).await;
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::for_test(directory.path().to_owned());
+            config.stream_fallback_timeout = std::time::Duration::ZERO;
+            config.parallel_threshold = 1;
+            config.chunk_size = 4;
+            config.upstream_timeout = std::time::Duration::from_millis(300);
+            let state = AppState::new(config).await.unwrap();
+            for (index, fixture) in [&stalled, &healthy].into_iter().enumerate() {
+                state
+                    .nodes
+                    .create(NodeInput {
+                        name: format!("parallel-stall-{index}"),
+                        url: fixture.url(),
+                        registry_route_id: DOCKER_HUB_ROUTE_ID,
+                        enabled: true,
+                        priority: index as i32,
+                        max_concurrency: 2,
+                        cf_preferred: false,
+                        connect_ip_type: "ip".into(),
+                        connect_ip: None,
+                        auth_mode: "none".into(),
+                        auth_username: None,
+                        auth_header: None,
+                        auth_secret: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let response = request(
+                registry_router(state.clone()),
+                Method::GET,
+                &blob_path(&digest(&bytes)),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                to_bytes(response.into_body(), usize::MAX),
+            )
+            .await
+            .expect("a stalled chunk must not hang the stream")
+            .unwrap();
+            assert_eq!(body.as_ref(), bytes);
+            assert_eq!(state.cache.stats().await.unwrap().entries, 1);
+            assert!(stalled.ranges().await.iter().any(Option::is_some));
+        }
+
+        #[tokio::test]
         async fn streaming_parallel_reads_finish_while_downstream_is_paused() {
             const CHUNK: usize = 64 * 1024;
             let bytes = vec![b'b'; 20 * CHUNK];

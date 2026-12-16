@@ -1271,6 +1271,8 @@ struct ParallelChunkRequest {
     chunk: StreamChunk,
     range_failures: std::sync::Arc<DashMap<uuid::Uuid, ()>>,
     metrics: crate::transfer_metrics::TransferMetrics,
+    /// 单个分片在多少时间内没有收到任何字节就放弃该节点，与顺序流式路径一致。
+    no_progress_timeout: std::time::Duration,
 }
 
 async fn relay_parallel_ranges(relay: ParallelRelay<'_>) -> ApiResult<()> {
@@ -1305,6 +1307,9 @@ async fn relay_parallel_ranges(relay: ParallelRelay<'_>) -> ApiResult<()> {
                 chunk,
                 range_failures: relay.range_failures.clone(),
                 metrics: relay.scheduler.transfer_metrics(),
+                no_progress_timeout: relay
+                    .client_idle_timeout
+                    .min(std::time::Duration::from_secs(30)),
             };
             async move {
                 let memory = tokio::time::timeout(
@@ -1423,13 +1428,27 @@ async fn fetch_parallel_chunk(
                 }
                 let mut body = response.bytes_stream();
                 let mut bytes = BytesMut::with_capacity(expected as usize);
-                while let Some(chunk) = body.next().await {
+                let mut progress_deadline =
+                    tokio::time::Instant::now() + request.no_progress_timeout;
+                loop {
+                    let next = match tokio::time::timeout_at(progress_deadline, body.next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            return Err(AppError::Upstream(
+                                "stream chunk stalled without progress".into(),
+                            ));
+                        }
+                    };
+                    let Some(chunk) = next else {
+                        break;
+                    };
                     let chunk = chunk.map_err(|error| AppError::Upstream(error.to_string()))?;
                     if bytes.len().saturating_add(chunk.len()) as u64 > expected {
                         return Err(AppError::Integrity);
                     }
                     request.metrics.record_upstream_bytes(chunk.len() as u64);
                     bytes.extend_from_slice(&chunk);
+                    progress_deadline = tokio::time::Instant::now() + request.no_progress_timeout;
                 }
                 if bytes.len() as u64 != expected {
                     return Err(AppError::Integrity);
