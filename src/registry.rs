@@ -1276,7 +1276,15 @@ struct ParallelChunkRequest {
 }
 
 async fn relay_parallel_ranges(relay: ParallelRelay<'_>) -> ApiResult<()> {
-    let nodes = std::sync::Arc::new(relay.nodes.to_vec());
+    // 与缓存下载路径一致：慢源不领分片，只作整层兜底。
+    let leaders = relay
+        .scheduler
+        .parallel_chunk_nodes(relay.nodes, relay.config.chunk_size);
+    let nodes = std::sync::Arc::new(if leaders.is_empty() {
+        relay.nodes.to_vec()
+    } else {
+        leaders
+    });
     let path: std::sync::Arc<str> = relay.path.to_owned().into();
     let headers = std::sync::Arc::new(relay.headers.clone());
     let mut chunks = Vec::new();

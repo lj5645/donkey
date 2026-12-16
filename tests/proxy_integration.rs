@@ -1841,6 +1841,93 @@ mod proxy_integration {
         }
 
         #[tokio::test]
+        async fn streaming_parallel_chunk_scheduling_skips_slow_sources() {
+            // 慢源不该领分片：分片按序交付，一个慢源上的分片会拖住整层。
+            // 三个源里两个快（16 MiB/s）、一个慢（16 KiB/s），只有快的两条
+            // 应该收到 Range 分片请求。
+            let bytes = b"0123456789abcdef".to_vec();
+            let fast_a = Fixture::start(FixtureBehavior::ValidRange, bytes.clone()).await;
+            let fast_b = Fixture::start(FixtureBehavior::ValidRange, bytes.clone()).await;
+            let slow = Fixture::start(FixtureBehavior::ValidRange, bytes.clone()).await;
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::for_test(directory.path().to_owned());
+            config.stream_fallback_timeout = std::time::Duration::ZERO;
+            config.parallel_threshold = 1;
+            config.chunk_size = 4;
+            config.chunk_concurrency = 4;
+            let state = AppState::new(config).await.unwrap();
+            let fixtures = [&fast_a, &fast_b, &slow];
+            let mut ids = Vec::new();
+            for (index, fixture) in fixtures.iter().enumerate() {
+                let view = state
+                    .nodes
+                    .create(NodeInput {
+                        name: format!("speed-{index}"),
+                        url: fixture.url(),
+                        registry_route_id: DOCKER_HUB_ROUTE_ID,
+                        enabled: true,
+                        priority: index as i32,
+                        max_concurrency: 2,
+                        cf_preferred: false,
+                        connect_ip_type: "ip".into(),
+                        connect_ip: None,
+                        auth_mode: "none".into(),
+                        auth_username: None,
+                        auth_header: None,
+                        auth_secret: None,
+                    })
+                    .await
+                    .unwrap();
+                ids.push(view.node.id);
+            }
+            state
+                .nodes
+                .record_transfer(
+                    ids[0],
+                    16 * 1024 * 1024,
+                    std::time::Duration::from_secs(1),
+                    true,
+                )
+                .await;
+            state
+                .nodes
+                .record_transfer(
+                    ids[1],
+                    16 * 1024 * 1024,
+                    std::time::Duration::from_secs(1),
+                    true,
+                )
+                .await;
+            state
+                .nodes
+                .record_transfer(ids[2], 16 * 1024, std::time::Duration::from_secs(1), true)
+                .await;
+
+            let response = request(
+                registry_router(state.clone()),
+                Method::GET,
+                &blob_path(&digest(&bytes)),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                to_bytes(response.into_body(), usize::MAX),
+            )
+            .await
+            .expect("slow source must not be given chunks")
+            .unwrap();
+            assert_eq!(body.as_ref(), bytes);
+            assert!(
+                slow.ranges().await.iter().all(Option::is_none),
+                "the slow source must not receive range chunk requests"
+            );
+            assert!(fast_a.ranges().await.iter().any(Option::is_some));
+            assert_eq!(state.cache.stats().await.unwrap().entries, 1);
+        }
+
+        #[tokio::test]
         async fn streaming_parallel_reads_finish_while_downstream_is_paused() {
             const CHUNK: usize = 64 * 1024;
             let bytes = vec![b'b'; 20 * CHUNK];

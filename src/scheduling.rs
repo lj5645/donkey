@@ -159,7 +159,7 @@ fn promote_exploration(candidates: &mut [ScheduleCandidate<'_>], sequence: u64) 
     }
 }
 
-fn projected_cost(candidate: &ScheduleCandidate<'_>, context: ScheduleContext) -> f64 {
+pub(crate) fn projected_cost(candidate: &ScheduleCandidate<'_>, context: ScheduleContext) -> f64 {
     let throughput = candidate.capacity_bps.max(256.0 * 1024.0);
     let reliability = candidate.success_rate.clamp(0.05, 1.0);
     let load = candidate.active as f64 / candidate.max_concurrency.max(1) as f64;

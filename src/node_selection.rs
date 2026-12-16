@@ -188,6 +188,75 @@ impl NodeSelector {
         algorithm.order(candidates, context, policy)
     }
 
+    /// 并行分片只用「预计耗时接近最优」的节点。
+    ///
+    /// 分片是按序交付的，一个明显偏慢的源上的分片会把整层的交付拖住。
+    /// 这里复用 `projected_cost`（延迟 + 负载 × 分片 / 吞吐）过滤，只保留
+    /// 预计耗时不超过最优节点 2.5 倍的候选；被过滤掉的慢源仍然留在整层
+    /// 兜底（`download_whole`）里，只是不再领分片。
+    pub(crate) fn parallel_chunk_leaders<'a>(
+        &self,
+        nodes: &'a [NodeView],
+        chunk_bytes: u64,
+    ) -> Vec<&'a NodeView> {
+        const MAX_SLOWDOWN_RATIO: f64 = 2.5;
+        let now = Instant::now();
+        let candidates = nodes
+            .iter()
+            .filter(|node| node.node.enabled && node.route.enabled)
+            .map(|node| ScheduleCandidate {
+                node,
+                capacity_bps: self.measured_speed(node),
+                latency_ms: node.metric.latency_ms.max(0) as u64,
+                success_rate: node.metric.success_rate,
+                active: self.capacity.active(node.node.id),
+                max_concurrency: usize::from(node.max_concurrency),
+                measured: self.speeds.contains_key(&node.node.id) || node.metric.speed_bps > 0,
+                recently_recovered: self
+                    .recovered
+                    .get(&node.node.id)
+                    .is_some_and(|until| *until > now),
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() < 2 {
+            return candidates
+                .into_iter()
+                .map(|candidate| candidate.node)
+                .collect();
+        }
+        let context = ScheduleContext {
+            sequence: 0,
+            blob_size: 0,
+            range_required: true,
+            chunk: Some((0, chunk_bytes.saturating_sub(1))),
+        };
+        let costs = candidates
+            .iter()
+            .map(|candidate| projected_cost(candidate, context))
+            .collect::<Vec<_>>();
+        let best = costs.iter().copied().fold(f64::INFINITY, f64::min);
+        if !best.is_finite() {
+            return candidates
+                .into_iter()
+                .map(|candidate| candidate.node)
+                .collect();
+        }
+        let kept = candidates
+            .iter()
+            .zip(&costs)
+            .filter(|(_, cost)| **cost <= best * MAX_SLOWDOWN_RATIO)
+            .map(|(candidate, _)| candidate.node)
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.node)
+                .collect()
+        } else {
+            kept
+        }
+    }
+
     pub(crate) fn try_acquire(&self, node_id: Uuid, max_concurrency: u16) -> Option<NodeLease> {
         self.capacity.try_acquire(node_id, max_concurrency)
     }

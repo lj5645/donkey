@@ -905,8 +905,14 @@ impl Scheduler {
 
     async fn download_parallel(&self, request: ParallelDownloadRequest<'_>) -> ApiResult<()> {
         let chunks = chunks(request.total_size, request.runtime.chunk_size);
-        let node_capacity = request
-            .nodes
+        // 慢源不领分片：按序交付下，一个慢分片会拖住整层。
+        let leaders = self.parallel_chunk_nodes(request.nodes, request.runtime.chunk_size);
+        let chunk_nodes = if leaders.is_empty() {
+            request.nodes.to_vec()
+        } else {
+            leaders
+        };
+        let node_capacity = chunk_nodes
             .iter()
             .map(|node| usize::from(node.max_concurrency))
             .sum::<usize>();
@@ -916,7 +922,7 @@ impl Scheduler {
         let results = stream::iter(chunks.clone())
             .map(|chunk| {
                 let scheduler = self.clone();
-                let nodes = request.nodes.to_vec();
+                let nodes = chunk_nodes.clone();
                 let request_path = request.request_path.to_owned();
                 let request_headers = request.request_headers.clone();
                 // A retry may choose a different chunk size. Persist the byte
@@ -1276,6 +1282,19 @@ impl Scheduler {
         policy: SchedulerPolicy,
     ) -> Vec<&'a NodeView> {
         self.selector.order_with_context(nodes, context, policy)
+    }
+
+    /// 并行分片候选：只保留预计耗时接近最优的节点，慢源留给整层兜底。
+    pub(crate) fn parallel_chunk_nodes(
+        &self,
+        nodes: &[NodeView],
+        chunk_size: u64,
+    ) -> Vec<NodeView> {
+        self.selector
+            .parallel_chunk_leaders(nodes, chunk_size)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn try_acquire(&self, node_id: Uuid, max_concurrency: u16) -> Option<NodeLease> {
